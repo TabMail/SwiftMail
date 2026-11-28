@@ -1,14 +1,28 @@
 import Foundation
 import NIO
 import NIOEmbedded
+import NIOSSL
+import NIOTLS
 import Testing
 @testable import SwiftMail
 
 /// What a failed STARTTLS upgrade reports. The end-to-end cases run against a
 /// scripted server that offers STARTTLS and then answers it, or the client's
-/// first TLS bytes, with something other than a completed handshake.
+/// first TLS bytes, with something other than a completed handshake. That server
+/// uses POSIX sockets, so those cases are gated like the other socket tests.
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct SMTPStartTLSFailureTests {
+    private static let upgradeFailed = "STARTTLS upgrade failed: "
+
+    private func tlsFailedReason(_ error: SMTPError?) -> String? {
+        guard case .tlsFailed(let reason)? = error else {
+            Issue.record("Expected tlsFailed, got \(String(describing: error))")
+            return nil
+        }
+        return reason
+    }
+
+    #if os(macOS) || os(Linux)
     /// A fatal TLS alert record: content type 21, record version 3.1, length 2,
     /// level fatal (2), description protocol_version (70). A server that cannot
     /// speak the client's minimum TLS version answers its ClientHello with this.
@@ -16,8 +30,6 @@ struct SMTPStartTLSFailureTests {
 
     /// Plain text where a TLS record should be.
     private static let notTLS: [UInt8] = Array("250 not a TLS record\r\n".utf8)
-
-    private static let upgradeFailed = "STARTTLS upgrade failed: "
 
     private func connectError(
         answer: SMTPStartTLSAnswer,
@@ -44,14 +56,6 @@ struct SMTPStartTLSFailureTests {
             }
         }
         return (caught, testServer.recordedCommands)
-    }
-
-    private func tlsFailedReason(_ error: SMTPError?) -> String? {
-        guard case .tlsFailed(let reason)? = error else {
-            Issue.record("Expected tlsFailed, got \(String(describing: error))")
-            return nil
-        }
-        return reason
     }
 
     // MARK: - The handshake's own error is reported
@@ -104,6 +108,20 @@ struct SMTPStartTLSFailureTests {
     }
 
     @Test
+    func lowercaseSTARTTLSKeywordIsUpgraded() async throws {
+        let result = try await connectError(
+            answer: .refuse("454 4.7.0 TLS not available due to temporary reason"),
+            ehloCapabilities: ["starttls"]
+        )
+        #expect(result.commands.contains("STARTTLS"), "\(result.commands)")
+        let reason = try #require(tlsFailedReason(result.error))
+        #expect(reason.contains("454"), "\(reason)")
+    }
+    #endif
+
+    // MARK: - After the handshake, the command's own error stands
+
+    @Test
     func unansweredEHLOAfterUpgradeReportsTheTimeout() async throws {
         let server = SMTPServer(
             host: "smtp.example.com",
@@ -121,7 +139,7 @@ struct SMTPStartTLSFailureTests {
             try await server.applyPostEHLOTLSPolicy(
                 transportMode: .startTLSRequired,
                 capabilities: ["STARTTLS"],
-                startTLSOverrideForTesting: {}
+                startTLSOverrideForTesting: { nil }
             )
         } catch let error as SMTPError {
             caught = error
@@ -131,24 +149,59 @@ struct SMTPStartTLSFailureTests {
         #expect(await !server.hasChannelForTesting)
     }
 
-    // MARK: - EHLO keywords in any case
-
     @Test
-    func lowercaseSTARTTLSKeywordIsUpgraded() async throws {
-        let result = try await connectError(
-            answer: .refuse("454 4.7.0 TLS not available due to temporary reason"),
-            ehloCapabilities: ["starttls"]
-        )
-        #expect(result.commands.contains("STARTTLS"), "\(result.commands)")
-        let reason = try #require(tlsFailedReason(result.error))
-        #expect(reason.contains("454"), "\(reason)")
+    func errorAfterCompletedHandshakeLeavesTheEHLOReplyAsTheResult() async throws {
+        let server = SMTPServer(host: "smtp.example.com", port: 587, transportSecurity: .startTLS)
+        let channel = NIOAsyncTestingChannel()
+        try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587))
+        await server.replaceChannelForTesting(channel)
+
+        let outcome = Task { () -> Error? in
+            do {
+                try await server.applyPostEHLOTLSPolicy(
+                    transportMode: .startTLSRequired,
+                    capabilities: ["STARTTLS"],
+                    startTLSOverrideForTesting: {
+                        // Stands in for the TLS handler: the handshake completes,
+                        // then a TLS error arrives, as when a server closes the
+                        // connection without a TLS close notification.
+                        let recorder = TLSHandshakeErrorRecorder(eventLoop: channel.eventLoop)
+                        try await channel.eventLoop.submit {
+                            try channel.pipeline.syncOperations.addHandler(recorder, position: .first)
+                            channel.pipeline.fireUserInboundEventTriggered(
+                                TLSUserEvent.handshakeCompleted(negotiatedProtocol: nil)
+                            )
+                            channel.pipeline.fireErrorCaught(NIOSSLError.uncleanShutdown)
+                        }.get()
+                        // The error went on down the pipeline.
+                        await #expect(throws: NIOSSLError.self) { try await channel.throwIfErrorCaught() }
+                        return recorder
+                    }
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        // The server's reply to the EHLO passes through the recorder to the command.
+        _ = try await channel.waitForOutboundWrite(as: ByteBuffer.self)
+        try await channel.writeInbound(SMTPResponse(code: 421, message: "4.3.2 Service not available"))
+
+        let reason = try #require(tlsFailedReason(await outcome.value as? SMTPError))
+        #expect(reason.hasPrefix(Self.upgradeFailed + "SMTP "), "\(reason)")
+        #expect(reason == Self.upgradeFailed + "SMTP connection failed: SMTP error: 421 4.3.2 Service not available")
+        #expect(await !server.hasChannelForTesting)
     }
+
+    // MARK: - EHLO keywords in any case
 
     @Test
     func ehloKeywordsAreReadInAnyCase() async {
         let server = SMTPServer(host: "smtp.example.com", port: 587)
         let capabilities = await server.parseCapabilities(
-            from: "250-smtp.test greets you\n250-starttls\n250-8bitmime\n250-Size 1000\n250 auth plain login"
+            from: "250-smtp.test greets you\n250-starttls\n250-8bitmime\n250-Size 1000\n250-xprofile AbCd\n"
+                + "250 auth plain login"
         )
         #expect(capabilities.contains("STARTTLS"), "\(capabilities)")
         #expect(capabilities.contains("8BITMIME"), "\(capabilities)")
@@ -156,5 +209,7 @@ struct SMTPStartTLSFailureTests {
         #expect(capabilities.contains("AUTH PLAIN"), "\(capabilities)")
         #expect(capabilities.contains("AUTH LOGIN"), "\(capabilities)")
         #expect(SMTPServer.maximumMessageSizeOctets(from: capabilities) == 1000)
+        // Only the keyword is normalized; a parameter keeps the server's spelling.
+        #expect(capabilities.contains("XPROFILE AbCd"), "\(capabilities)")
     }
 }

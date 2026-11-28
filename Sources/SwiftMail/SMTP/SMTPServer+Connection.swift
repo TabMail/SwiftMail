@@ -184,7 +184,7 @@ extension SMTPServer {
     func applyPostEHLOTLSPolicy(
         transportMode: SMTPTransportMode,
         capabilities: [String],
-        startTLSOverrideForTesting: (@Sendable () async throws -> Void)? = nil
+        startTLSOverrideForTesting: (@Sendable () async throws -> TLSHandshakeErrorRecorder?)? = nil
     ) async throws {
         let permit = try await operationGate.acquire()
         defer { operationGate.release(permit) }
@@ -200,7 +200,7 @@ extension SMTPServer {
         transportMode: SMTPTransportMode,
         capabilities: [String],
         holding permit: SMTPOperationGate.Permit,
-        startTLSOverrideForTesting: (@Sendable () async throws -> Void)? = nil
+        startTLSOverrideForTesting: (@Sendable () async throws -> TLSHandshakeErrorRecorder?)? = nil
     ) async throws {
         if Self.requiresMissingSTARTTLSError(
             transportMode: transportMode,
@@ -220,7 +220,7 @@ extension SMTPServer {
             var handshake: TLSHandshakeErrorRecorder?
             do {
                 if let startTLSOverrideForTesting {
-                    try await startTLSOverrideForTesting()
+                    handshake = try await startTLSOverrideForTesting()
                 } else {
                     handshake = try await startTLS(holding: permit)
                 }
@@ -235,6 +235,8 @@ extension SMTPServer {
             } catch {
                 // A failed handshake surfaces only as a closed channel under the
                 // EHLO that follows it; report the handshake's own error instead.
+                // Once the handshake completed nothing is recorded, so the
+                // command's own error stands.
                 let cause = await handshake?.recordedError() ?? error
                 let failureMessage = "STARTTLS failed for \(host):\(port): \(cause). "
                     + "Cannot continue without encryption."
@@ -347,14 +349,15 @@ extension SMTPServer {
         let host = self.host
 
         // Add SSL handler to the pipeline using EventLoop submission to ensure correct thread.
-        // The recorder goes in with it, before any handshake reply can arrive.
+        // Adding the TLS handler starts the handshake, which can fail at once, so the
+        // recorder goes in first and the TLS handler then goes in front of it.
         let handshake = TLSHandshakeErrorRecorder(eventLoop: channel.eventLoop)
         try await channel.eventLoop.submit {
             let sslContext = try NIOSSLContext(configuration: finalTlsConfig)
             let serverHostname = MailTLSConfiguration.serverHostnameForTLSHandler(host: host)
             let sslHandler = try NIOSSLClientHandler(context: sslContext, serverHostname: serverHostname)
+            try channel.pipeline.syncOperations.addHandler(handshake, position: .first)
             try channel.pipeline.syncOperations.addHandler(sslHandler, position: .first)
-            try channel.pipeline.syncOperations.addHandler(handshake, position: .after(sslHandler))
         }.get()
 
         // Set TLS flag

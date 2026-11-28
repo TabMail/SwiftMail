@@ -155,6 +155,46 @@ struct SMTPStartTLSFailureTests {
         #expect(await !server.hasChannelForTesting)
     }
 
+    // MARK: - During the handshake, the first error is the one reported
+
+    @Test
+    func connectionResetDuringTheHandshakeIsReportedOverTheLaterEOF() async throws {
+        let server = SMTPServer(host: "smtp.example.com", port: 587, transportSecurity: .startTLS)
+        let channel = NIOAsyncTestingChannel()
+        try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587))
+        await server.replaceChannelForTesting(channel)
+
+        let outcome = Task { () -> Error? in
+            do {
+                try await server.applyPostEHLOTLSPolicy(
+                    transportMode: .startTLSRequired,
+                    capabilities: ["STARTTLS"]
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        // STARTTLS is accepted, so the real TLS handler goes in and sends its ClientHello.
+        _ = try await channel.waitForOutboundWrite(as: ByteBuffer.self)
+        try await channel.writeInbound(SMTPResponse(code: 220, message: "2.0.0 Ready to start TLS"))
+        _ = try await channel.waitForOutboundWrite(as: ByteBuffer.self)
+
+        // What a socket channel does when a read fails with a reset mid-handshake: it reports
+        // the error, then goes inactive on its own (not through the TLS handler's close), so
+        // the TLS handler reports end of stream during the handshake as a second error.
+        let reset = IOError(errnoCode: ECONNRESET, reason: "read(descriptor:pointer:size:)")
+        try await channel.testingEventLoop.executeInContext {
+            channel.pipeline.fireErrorCaught(reset)
+            channel.pipeline.fireChannelInactive()
+        }
+
+        let reason = try #require(tlsFailedReason(await outcome.value as? SMTPError))
+        #expect(reason == Self.upgradeFailed + "\(reset)")
+        #expect(await !server.hasChannelForTesting)
+    }
+
     // MARK: - After the handshake, the command's own error stands
 
     @Test

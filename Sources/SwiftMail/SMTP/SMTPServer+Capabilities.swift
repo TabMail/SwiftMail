@@ -68,8 +68,12 @@ extension SMTPServer {
             // For EHLO responses, each line starts with a response code (e.g., "250-AUTH LOGIN PLAIN")
             let prefix = capabilityLine.prefix(4)
             if capabilityLine.count > 4 && (prefix.hasPrefix("250-") || prefix.hasPrefix("250 ")) {
-                // Extract the capability (after the response code)
-                let capabilityPart = capabilityLine.dropFirst(4).trimmingCharacters(in: .whitespaces)
+                // Extract the capability (after the response code). EHLO keywords
+                // must be recognized in any case (RFC 5321 section 4.1.1.1), so the
+                // line is kept in upper case; the parameters read here, SASL
+                // mechanism names (upper case by definition) and the SIZE number,
+                // keep their meaning.
+                let capabilityPart = capabilityLine.dropFirst(4).trimmingCharacters(in: .whitespaces).uppercased()
 
                 // Special handling for AUTH capability which may list multiple methods
                 if capabilityPart.hasPrefix("AUTH ") {

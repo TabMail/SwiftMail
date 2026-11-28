@@ -100,6 +100,18 @@ enum SMTPScriptAction {
     case silence
 }
 
+/// How the scripted server answers STARTTLS. Without one it answers 500, as for
+/// any command it does not know.
+enum SMTPStartTLSAnswer {
+    /// Refuse the upgrade with this reply line (CRLF appended).
+    case refuse(String)
+    /// Never answer, but keep the connection open and keep reading.
+    case silence
+    /// Accept with 220, wait for the client's first TLS bytes, answer them with
+    /// these raw bytes instead of a TLS handshake, then close once the client has.
+    case acceptThenAnswerHandshake([UInt8])
+}
+
 /// Per-command reply scripts. Each list is consumed one action per received
 /// command across the whole connection; the last action repeats once the list
 /// is exhausted, so single-element scripts describe a constant behavior.
@@ -110,6 +122,7 @@ struct SMTPServerScript {
     var onRcptTo: [SMTPScriptAction] = [.reply("250 OK")]
     var onData: [SMTPScriptAction] = [.reply("354 End data with <CRLF>.<CRLF>")]
     var onContent: [SMTPScriptAction] = [.reply("250 2.0.0 OK queued as TEST42")]
+    var startTLSAnswer: SMTPStartTLSAnswer?
     var contentReadGate: SMTPTestContentReadGate?
     var contentReadDelay: TimeInterval = 0
     var receiveBufferBytes: Int32?
@@ -504,6 +517,10 @@ final class SMTPTestServer {
             return .keepGoing
         }
 
+        if upper == "STARTTLS", let answer = script.startTLSAnswer {
+            return answerStartTLS(answer, fd: fileDescriptor)
+        }
+
         if upper.hasPrefix("MAIL FROM") {
             return apply(nextMailFromAction(), fd: fileDescriptor)
         }
@@ -537,6 +554,32 @@ final class SMTPTestServer {
 
         sendLine(fd: fileDescriptor, "500 Unrecognized command\r\n")
         return .keepGoing
+    }
+
+    private func answerStartTLS(_ answer: SMTPStartTLSAnswer, fd fileDescriptor: Int32) -> CommandOutcome {
+        switch answer {
+            case .refuse(let line):
+                sendLine(fd: fileDescriptor, line + "\r\n")
+                return .keepGoing
+            case .silence:
+                return .keepGoing
+            case .acceptThenAnswerHandshake(let bytes):
+                sendLine(fd: fileDescriptor, "220 2.0.0 Ready to start TLS\r\n")
+                let readBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+                defer { readBuf.deallocate() }
+                // The client's first TLS bytes, then the scripted answer.
+                guard read(fileDescriptor, readBuf, 65536) > 0 else { return .closeConnection }
+                bytes.withUnsafeBufferPointer { buf in
+                    guard let ptr = buf.baseAddress else { return }
+                    _ = write(fileDescriptor, ptr, buf.count)
+                }
+                // Half-close and wait for the client to hang up, so unread
+                // client bytes never turn the close into a reset that could
+                // discard the answer before the client reads it.
+                shutdown(fileDescriptor, SHUT_WR)
+                while read(fileDescriptor, readBuf, 65536) > 0 {}
+                return .closeConnection
+        }
     }
 
     private func apply(_ action: SMTPScriptAction, fd fileDescriptor: Int32) -> CommandOutcome {

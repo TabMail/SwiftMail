@@ -217,11 +217,12 @@ extension SMTPServer {
             transportMode: transportMode,
             capabilities: capabilities
         ) {
+            var handshake: TLSHandshakeErrorRecorder?
             do {
                 if let startTLSOverrideForTesting {
                     try await startTLSOverrideForTesting()
                 } else {
-                    try await startTLS(holding: permit)
+                    handshake = try await startTLS(holding: permit)
                 }
 
                 // RFC 3207 resets the SMTP protocol state after STARTTLS. Use
@@ -232,55 +233,16 @@ extension SMTPServer {
                 await closeAndClearChannel(holding: permit)
                 throw error
             } catch {
-                let failureMessage = "STARTTLS failed for \(host):\(port): \(error.localizedDescription). "
+                // A failed handshake surfaces only as a closed channel under the
+                // EHLO that follows it; report the handshake's own error instead.
+                let cause = await handshake?.recordedError() ?? error
+                let failureMessage = "STARTTLS failed for \(host):\(port): \(cause). "
                     + "Cannot continue without encryption."
                 logger.error("\(failureMessage)")
                 await closeAndClearChannel(holding: permit)
-                throw SMTPError.tlsFailed("STARTTLS upgrade failed: \(error.localizedDescription)")
+                throw SMTPError.tlsFailed("STARTTLS upgrade failed: \(cause)")
             }
         }
-    }
-
-    static func resolveTransportMode(
-        port: Int,
-        transportSecurity: MailTransportSecurity
-    ) -> SMTPTransportMode {
-        switch transportSecurity {
-            case .automatic:
-                switch port {
-                    case 465:
-                        return .implicitTLS
-                    case 587:
-                        return .startTLSIfAvailable
-                    default:
-                        return .plainText
-                }
-            case .implicitTLS:
-                return .implicitTLS
-            case .startTLS:
-                return .startTLSRequired
-            case .plainText:
-                return .plainText
-        }
-    }
-
-    static func requiresSTARTTLSUpgrade(
-        transportMode: SMTPTransportMode,
-        capabilities: [String]
-    ) -> Bool {
-        switch transportMode {
-            case .startTLSIfAvailable, .startTLSRequired:
-                return capabilities.contains("STARTTLS")
-            case .implicitTLS, .plainText:
-                return false
-        }
-    }
-
-    static func requiresMissingSTARTTLSError(
-        transportMode: SMTPTransportMode,
-        capabilities: [String]
-    ) -> Bool {
-        transportMode == .startTLSRequired && !capabilities.contains("STARTTLS")
     }
 
     var hasChannelForTesting: Bool {
@@ -352,9 +314,10 @@ extension SMTPServer {
        - `SMTPError.tlsFailed` if TLS negotiation fails
        - `SMTPError.commandFailed` if STARTTLS command fails
        - `SMTPError.connectionFailed` if not connected
+     - Returns: The recorder installed after the TLS handler, which keeps a failed handshake's error
      - Note: Logs TLS upgrade attempts at info level
      */
-    private func startTLS(holding permit: SMTPOperationGate.Permit) async throws {
+    private func startTLS(holding permit: SMTPOperationGate.Permit) async throws -> TLSHandshakeErrorRecorder {
         // Send STARTTLS command using the modernized command approach
         let command = StartTLSCommand()
         let success = try await executeCommand(
@@ -383,15 +346,19 @@ extension SMTPServer {
         let finalTlsConfig = tlsConfig
         let host = self.host
 
-        // Add SSL handler to the pipeline using EventLoop submission to ensure correct thread
+        // Add SSL handler to the pipeline using EventLoop submission to ensure correct thread.
+        // The recorder goes in with it, before any handshake reply can arrive.
+        let handshake = TLSHandshakeErrorRecorder(eventLoop: channel.eventLoop)
         try await channel.eventLoop.submit {
             let sslContext = try NIOSSLContext(configuration: finalTlsConfig)
             let serverHostname = MailTLSConfiguration.serverHostnameForTLSHandler(host: host)
             let sslHandler = try NIOSSLClientHandler(context: sslContext, serverHostname: serverHostname)
             try channel.pipeline.syncOperations.addHandler(sslHandler, position: .first)
+            try channel.pipeline.syncOperations.addHandler(handshake, position: .after(sslHandler))
         }.get()
 
         // Set TLS flag
         isTLSEnabled = true
+        return handshake
     }
 }

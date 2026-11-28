@@ -202,8 +202,8 @@ struct SMTPStartTLSFailureTests {
     @Test
     func socketErrorBeforeTheHandshakeIsAConnectionFailure() async throws {
         let server = SMTPServer(host: "smtp.example.com", port: 587, transportSecurity: .startTLS)
-        let channel = EmbeddedChannel()
-        try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587)).get()
+        let channel = NIOAsyncTestingChannel()
+        try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587))
         await server.replaceChannelForTesting(channel)
 
         let socketError = IOError(errnoCode: ETIMEDOUT, reason: "write(descriptor:pointer:size:)")

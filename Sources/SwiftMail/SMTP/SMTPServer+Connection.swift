@@ -315,7 +315,7 @@ extension SMTPServer {
      - Throws:
        - `SMTPError.tlsFailed` if TLS negotiation fails
        - `SMTPError.commandFailed` if STARTTLS command fails
-       - `SMTPError.connectionFailed` if not connected
+       - `SMTPError.connectionFailed` if not connected, or if the connection closed before the handshake began
      - Returns: The recorder installed after the TLS handler, which keeps a failed handshake's error
      - Note: Logs TLS upgrade attempts at info level
      */
@@ -352,13 +352,19 @@ extension SMTPServer {
         // Adding the TLS handler starts the handshake, which can fail at once, so the
         // recorder goes in first and the TLS handler then goes in front of it.
         let handshake = TLSHandshakeErrorRecorder(eventLoop: channel.eventLoop)
-        try await channel.eventLoop.submit {
-            let sslContext = try NIOSSLContext(configuration: finalTlsConfig)
-            let serverHostname = MailTLSConfiguration.serverHostnameForTLSHandler(host: host)
-            let sslHandler = try NIOSSLClientHandler(context: sslContext, serverHostname: serverHostname)
-            try channel.pipeline.syncOperations.addHandler(handshake, position: .first)
-            try channel.pipeline.syncOperations.addHandler(sslHandler, position: .first)
-        }.get()
+        do {
+            try await channel.eventLoop.submit {
+                let sslContext = try NIOSSLContext(configuration: finalTlsConfig)
+                let serverHostname = MailTLSConfiguration.serverHostnameForTLSHandler(host: host)
+                let sslHandler = try NIOSSLClientHandler(context: sslContext, serverHostname: serverHostname)
+                try channel.pipeline.syncOperations.addHandler(handshake, position: .first)
+                try channel.pipeline.syncOperations.addHandler(sslHandler, position: .first)
+            }.get()
+        } catch ChannelError.ioOnClosedChannel {
+            // The connection closed after the server accepted STARTTLS and before the
+            // handshake began, so TLS decided nothing: report the closed connection.
+            throw SMTPError.connectionFailed("Connection closed before the TLS handshake started")
+        }
 
         // Set TLS flag
         isTLSEnabled = true

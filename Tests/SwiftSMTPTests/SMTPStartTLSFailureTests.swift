@@ -119,6 +119,42 @@ struct SMTPStartTLSFailureTests {
     }
     #endif
 
+    // MARK: - Before the handshake, a closed connection is a connection failure
+
+    @Test
+    func connectionClosedBeforeTheHandshakeIsAConnectionFailure() async throws {
+        let server = SMTPServer(host: "smtp.example.com", port: 587, transportSecurity: .startTLS)
+        let channel = NIOAsyncTestingChannel()
+        try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587))
+        await server.replaceChannelForTesting(channel)
+
+        let outcome = Task { () -> Error? in
+            do {
+                try await server.applyPostEHLOTLSPolicy(
+                    transportMode: .startTLSRequired,
+                    capabilities: ["STARTTLS"]
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        // The server accepts STARTTLS and closes the connection in the same turn of
+        // the event loop, so the TLS handler can only be added to a closed channel.
+        _ = try await channel.waitForOutboundWrite(as: ByteBuffer.self)
+        try await channel.testingEventLoop.executeInContext {
+            let accepted = SMTPResponse(code: 220, message: "2.0.0 Ready to start TLS")
+            channel.pipeline.syncOperations.fireChannelRead(NIOAny(accepted))
+            channel.close(promise: nil)
+        }
+
+        let reason = try #require(tlsFailedReason(await outcome.value as? SMTPError))
+        #expect(reason == Self.upgradeFailed
+            + "SMTP connection failed: Connection closed before the TLS handshake started")
+        #expect(await !server.hasChannelForTesting)
+    }
+
     // MARK: - After the handshake, the command's own error stands
 
     @Test

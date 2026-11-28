@@ -237,7 +237,12 @@ extension SMTPServer {
                 // EHLO that follows it; report the handshake's own error instead.
                 // Once the handshake completed nothing is recorded, so the
                 // command's own error stands.
-                let cause = await handshake?.recordedError() ?? error
+                var cause = await handshake?.recordedError() ?? error
+                // A socket error is the connection failing, not TLS deciding
+                // anything: report it as one while its type is still known.
+                if let socketError = cause as? IOError {
+                    cause = SMTPError.connectionFailed("\(socketError)")
+                }
                 let failureMessage = "STARTTLS failed for \(host):\(port): \(cause). "
                     + "Cannot continue without encryption."
                 logger.error("\(failureMessage)")

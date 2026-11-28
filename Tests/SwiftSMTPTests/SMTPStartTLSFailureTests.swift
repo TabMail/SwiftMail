@@ -157,8 +157,12 @@ struct SMTPStartTLSFailureTests {
 
     // MARK: - During the handshake, the first error is the one reported
 
-    @Test
-    func connectionResetDuringTheHandshakeIsReportedOverTheLaterEOF() async throws {
+    /// A socket error is the connection failing, whatever its words: a reset, a
+    /// read that timed out, and a network that went down all read as one.
+    @Test(arguments: [ECONNRESET, ETIMEDOUT, ENETDOWN])
+    func socketErrorDuringTheHandshakeIsAConnectionFailureReportedOverTheLaterEOF(
+        errnoCode: CInt
+    ) async throws {
         let server = SMTPServer(host: "smtp.example.com", port: 587, transportSecurity: .startTLS)
         let channel = NIOAsyncTestingChannel()
         try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587))
@@ -181,17 +185,41 @@ struct SMTPStartTLSFailureTests {
         try await channel.writeInbound(SMTPResponse(code: 220, message: "2.0.0 Ready to start TLS"))
         _ = try await channel.waitForOutboundWrite(as: ByteBuffer.self)
 
-        // What a socket channel does when a read fails with a reset mid-handshake: it reports
-        // the error, then goes inactive on its own (not through the TLS handler's close), so
+        // What a socket channel does when a read fails mid-handshake: it reports the
+        // error, then goes inactive on its own (not through the TLS handler's close), so
         // the TLS handler reports end of stream during the handshake as a second error.
-        let reset = IOError(errnoCode: ECONNRESET, reason: "read(descriptor:pointer:size:)")
+        let socketError = IOError(errnoCode: errnoCode, reason: "read(descriptor:pointer:size:)")
         try await channel.testingEventLoop.executeInContext {
-            channel.pipeline.fireErrorCaught(reset)
+            channel.pipeline.fireErrorCaught(socketError)
             channel.pipeline.fireChannelInactive()
         }
 
         let reason = try #require(tlsFailedReason(await outcome.value as? SMTPError))
-        #expect(reason == Self.upgradeFailed + "\(reset)")
+        #expect(reason == Self.upgradeFailed + "SMTP connection failed: \(socketError)")
+        #expect(await !server.hasChannelForTesting)
+    }
+
+    @Test
+    func socketErrorBeforeTheHandshakeIsAConnectionFailure() async throws {
+        let server = SMTPServer(host: "smtp.example.com", port: 587, transportSecurity: .startTLS)
+        let channel = EmbeddedChannel()
+        try await channel.connect(to: try SocketAddress(ipAddress: "127.0.0.1", port: 587)).get()
+        await server.replaceChannelForTesting(channel)
+
+        let socketError = IOError(errnoCode: ETIMEDOUT, reason: "write(descriptor:pointer:size:)")
+        var caught: SMTPError?
+        do {
+            try await server.applyPostEHLOTLSPolicy(
+                transportMode: .startTLSRequired,
+                capabilities: ["STARTTLS"],
+                startTLSOverrideForTesting: { throw socketError }
+            )
+        } catch let error as SMTPError {
+            caught = error
+        }
+
+        let reason = try #require(tlsFailedReason(caught))
+        #expect(reason == Self.upgradeFailed + "SMTP connection failed: \(socketError)")
         #expect(await !server.hasChannelForTesting)
     }
 
